@@ -1182,6 +1182,8 @@ function baixarVideoTo (res, url, { attachment = false, onFim = () => {} } = {})
   }
 
   const ehInstagram = INSTAGRAM_URL_RE.test(url)
+  /** O Instagram escondeu o post de quem não está logado (ver `cadeiaYtdlp`). */
+  const igSemLogin = (stderr) => ehInstagram && /empty media response|without being logged-in/i.test(String(stderr || ''))
 
   const roda = (proxy, cb) => {
     const args = [
@@ -1404,12 +1406,46 @@ function baixarVideoTo (res, url, { attachment = false, onFim = () => {} } = {})
   // As três tentativas do yt-dlp. `aoEsgotar(code, stderr)` decide o que vem
   // depois — mudou de dono em 24/08: antes era sempre o fim da linha, agora
   // para TikTok ela é que virou o plano B.
+  //
+  // Instagram que esconde o post de quem não está logado (conta privada, idade,
+  // região) responde "empty media response ... without being logged-in". Repetir
+  // do mesmo IP segundos depois devolve a mesma coisa, e a pessoa esperava ~20 s
+  // pelas três tentativas para ouvir o mesmo não (medido em 01/12/2026, demanda
+  // 564). Nesse caso a cadeia pula a 2a tentativa direta e vai ao proxy, o único
+  // passo que troca o IP. O código segue `download_failed` com o texto do yt-dlp:
+  // é por ele que a tela mostra o aviso de login e tenta a reserva do Instagram
+  // (domma-ia #643), então trocar o código aqui quebraria a tela.
   const cadeiaYtdlp = (aoEsgotar) => {
+    // Última tentativa, pelo proxy residencial. Se o Instagram já tinha dito que
+    // o post exige login, é essa a causa que volta para a tela, e não o erro do
+    // proxy (504 do túnel, por exemplo), que não diz nada sobre o vídeo.
+    const viaProxy = (code, stderr, diretas) => {
+      const proxy = getNextProxy('br')
+      if (!proxy) {
+        console.warn('[video-download] ' + diretas + ' tentativa(s) direta(s) falharam e nao ha proxy', code)
+        return aoEsgotar(code, stderr)
+      }
+      console.warn('[video-download] ' + diretas + 'a tentativa falhou (' + code + '), ultima via proxy residencial')
+
+      roda(proxy, (err3, _stdout3, stderr3) => {
+        if (desistiu()) return
+        if (!err3) return responde()
+        const code3 = classify(err3, stderr3)
+        console.warn('[video-download] falha nas ' + (diretas + 1) + ' tentativas', code3, String(stderr3 || '').slice(0, 300))
+        if (igSemLogin(stderr)) return aoEsgotar(code, stderr)
+        return aoEsgotar(code3, stderr3)
+      })
+    }
+
     roda(null, (err, _stdout, stderr) => {
       if (desistiu()) return
       if (!err) return responde()
       const code1 = classify(err, stderr)
       if (definitivo(code1)) return encerra(code1, stderr)
+      if (igSemLogin(stderr)) {
+        console.warn('[video-download] Instagram exige login para esse post, sem repetir direto')
+        return viaProxy(code1, stderr, 1)
+      }
       console.warn('[video-download] 1a tentativa falhou (' + code1 + '), repetindo direto', String(stderr || '').slice(0, 300))
 
       roda(null, (err2, _stdout2, stderr2) => {
@@ -1417,21 +1453,7 @@ function baixarVideoTo (res, url, { attachment = false, onFim = () => {} } = {})
         if (!err2) return responde()
         const code2 = classify(err2, stderr2)
         if (definitivo(code2)) return encerra(code2, stderr2)
-
-        const proxy = getNextProxy('br')
-        if (!proxy) {
-          console.warn('[video-download] 2 tentativas diretas falharam e nao ha proxy', code2)
-          return aoEsgotar(code2, stderr2)
-        }
-        console.warn('[video-download] 2a tentativa falhou (' + code2 + '), ultima via proxy residencial')
-
-        roda(proxy, (err3, _stdout3, stderr3) => {
-          if (desistiu()) return
-          if (!err3) return responde()
-          const code3 = classify(err3, stderr3)
-          console.warn('[video-download] falha nas 3 tentativas', code3, String(stderr3 || '').slice(0, 300))
-          return aoEsgotar(code3, stderr3)
-        })
+        return viaProxy(code2, stderr2, 2)
       })
     })
   }
